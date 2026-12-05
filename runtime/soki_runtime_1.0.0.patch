@@ -1,0 +1,947 @@
+diff --git a/runtime/dsound_buffer_adapter.c b/runtime/dsound_buffer_adapter.c
+index c7f59e5..50fc9b2 100644
+--- a/runtime/dsound_buffer_adapter.c
++++ b/runtime/dsound_buffer_adapter.c
+@@ -739,6 +739,24 @@ static void buffer_call(enum Operation operation, uint32_t arguments)
+             recomp_dsound_buffer_stop(&buffer->model, now);
+             buffer->eg_releasing = false;
+         }
++        /* Soki: which sound plays (its size and first bytes, to find it in his banks), to the log. */
++        if (buffer->pcm && buffer->size >= 16u) {
++            static unsigned soki_sounds;
++            static uint32_t soki_last_data, soki_last_size;
++            if (soki_sounds < 4000u && (buffer->data != soki_last_data || buffer->size != soki_last_size)) {
++                ++soki_sounds; soki_last_data = buffer->data; soki_last_size = buffer->size;
++                fprintf(stderr, "recomp sc2: sound fmt=%x size=%u rate=%u at=%08x head=", buffer->format, buffer->size,
++                        buffer->rate, buffer->data);
++                for (unsigned i = 0u; i < 16u; ++i) fprintf(stderr, "%02x", buffer->pcm[i]);
++                fprintf(stderr, "\n");
++            }
++        } else {
++            static unsigned soki_other;
++            if (soki_other < 200u) {
++                ++soki_other;
++                fprintf(stderr, "recomp sc2: sound play fmt=%x size=%u data=%08x\n", buffer->format, buffer->size, buffer->data);
++            }
++        }
+         uint32_t continuing = buffer->model.playing && !(flags & RECOMP_DSOUND_PLAY_FROMSTART);
+         result = recomp_dsound_buffer_play(&buffer->model, flags, now);
+         if (!result && !continuing) {
+diff --git a/runtime/sc2_guest.cpp b/runtime/sc2_guest.cpp
+index 9d9dd91..16f99e9 100644
+--- a/runtime/sc2_guest.cpp
++++ b/runtime/sc2_guest.cpp
+@@ -32,6 +32,7 @@ extern "C" {
+ #include <algorithm>
+ #include <cstdio>
+ #include <cstring>
++#include <cstdlib>
+ #include <random>
+ #include <string>
+ #include <vector>
+@@ -51,6 +52,11 @@ bool g_grid_balanced = false; /* the grid laid out in rows of five (BalanceGrid)
+ bool g_guest_loaded[2];       /* Link, Heihachi in the guests' file (sc2_guest_loaded) */
+ bool g_profile_item[2];       /* ... with their profile items, 48 and 49 (sc2_guest_profile_item) */
+ bool g_boss_form[2];          /* ... with the final boss's form for each (sc2_guest_boss_form) */
++bool g_soki = false;          /* Soki from the guests' file's block 26 (sc2_soki_loaded) */
++bool g_soki_select = false;   /* his block's entry 37: the select's moves (/4/1) with his animations */
++uint32_t g_soki_select_bank;  /* its motions (part 1) in guest memory, for the select's slot 2 */
++uint32_t g_soki_select_pack;  /* the whole copy in guest memory (its moves: part 0) */
++bool g_extra_cell[30];        /* cells past the five rows holding a character (BalanceGrid) */
+ 
+ void Write(uint32_t address, const char *bytes, size_t length)
+ {
+@@ -163,6 +169,11 @@ const WeaponPart kHeihachiWeaponParts[2] = {
+ const RosterGuest kRoster[2] = {{27, 24, 4, 4}, {28, 25, 9, 2}};
+ /* ... and the final boss's form for each on its own disc (the Xbox's guest slot has 10) */
+ constexpr uint32_t kBossForm[2] = {9u, 11u}, kSlotBossForm = 10u;
++/* Soki: ID 16 (empty in every table of the program), block 26 after the guests', first in the fifth column's third
++   cell (BalanceGrid then puts him in the sixth row, left of Random). His model and moves stand on Nightmare's (17):
++   the rows the program has none of for 16 are Nightmare's; what each mode allows him is Spawn's, as for the guests
++   (0x464E0: column 1 is every select's, 3 the Museum's; Inferno's row has none there). */
++constexpr int kSokiBlock = 26, kSokiCell = 14, kNightmare = 17;
+ 
+ /* An olnk container's entry (offset in the file, size), or size 0 for a hole. */
+ bool Entry(std::FILE *f, uint64_t container, uint32_t index, uint64_t &at, uint32_t &size)
+@@ -258,6 +269,10 @@ static void BalanceGrid()
+         if (cell == kRandom || c < 0) continue;
+         (c == 27 || c == 28 ? guests : order).push_back(cell);
+     }
++    std::vector<int> extra;   /* (Soki: past the 25, in the sixth row) */
++    for (size_t at = 0; at < order.size(); ++at) {
++        if (g_soki && character(order[at]) == int(SC2_SOKI)) { extra.push_back(order[at]); order.erase(order.begin() + long(at)); break; }
++    }
+     for (size_t at = 0; at < order.size(); ++at) {
+         if (character(order[at]) != kSpawn) continue;
+         order.insert(order.begin() + long(at + 1), guests.begin(), guests.end());
+@@ -278,6 +293,13 @@ static void BalanceGrid()
+         std::memcpy(laid[at], cells[order[at]], 36);
+         Put<uint8_t>(kCellOf + uint32_t(character(order[at])), uint8_t(at));
+     }
++    /* (the sixth row: Random in 26, the added characters in 25, 27 and 28; sc2_hooks.c draws the row a column right) */
++    const int sixth[3] = {25, 27, 28};
++    for (size_t k = 0; k < extra.size() && k < 3; ++k) {
++        std::memcpy(laid[sixth[k]], cells[extra[k]], 36);
++        Put<uint8_t>(kCellOf + uint32_t(character(extra[k])), uint8_t(sixth[k]));
++        g_extra_cell[sixth[k]] = true;
++    }
+     std::memcpy(recomp_memory(kGrid, sizeof laid), laid, sizeof laid);
+     g_grid_balanced = true;
+ }
+@@ -385,6 +407,37 @@ void SetUpTitles(std::FILE *f, uint64_t ui, const char *path)
+     recomp_kernel_read_source_hook = TitleSource;
+ }
+ 
++/* (Soki: the reads of the guests' file, by entry, to stderr) */
++struct Named { uint64_t at; uint32_t size; std::string name; };
++std::vector<Named> g_named;
++std::string g_guests_name;
++uint64_t ReadLog(const char *host_path, uint64_t offset, uint32_t length)
++{
++    const uint64_t source = g_titles_path.empty() ? offset : TitleSource(host_path, offset, length);
++    if (host_path != nullptr && !g_guests_name.empty()) {
++        const size_t n = std::strlen(host_path);
++        if (n >= g_guests_name.size() && std::strcmp(host_path + n - g_guests_name.size(), g_guests_name.c_str()) == 0) {
++            const char *name = "?";
++            uint64_t into = offset;
++            for (const Named &e : g_named)
++                if (offset >= e.at && offset < e.at + (e.size ? e.size : 1u)) { name = e.name.c_str(); into = offset - e.at; }
++            std::fprintf(stderr, "recomp sc2: guests read %s +0x%llx len 0x%x\n", name, (unsigned long long)into, length);
++        }
++    }
++    return source;
++}
++
++void NameEntries(std::FILE *f, uint64_t container, const char *prefix)
++{
++    uint32_t head[8];
++    if (std::fseek(f, long(container), SEEK_SET) || std::fread(head, 4, 8, f) != 8) return;
++    for (uint32_t i = 0; i < head[0]; ++i) {
++        uint64_t at; uint32_t size;
++        if (!Entry(f, container, i, at, size) || !size) continue;
++        g_named.push_back({at, size, std::string(prefix) + std::to_string(i)});
++    }
++}
++
+ bool ApplyGuestRoster(const char *path)
+ {
+     std::FILE *f = std::fopen(path, "rb");
+@@ -432,7 +485,33 @@ bool ApplyGuestRoster(const char *path)
+             std::memcmp(profiles[g].data(), "GPRF", 4) != 0)
+             ok = false;
+     }
++    std::vector<uint8_t> soki, soki_select;
++    {
++        uint64_t at;
++        uint32_t length;
++        if (ok && Entry(f, characters, uint32_t(46 + 39 * kSokiBlock + 38), at, length) && length >= 0x10u + 0xf8u) {
++            soki.resize(length);
++            if (std::fseek(f, long(at), SEEK_SET) || std::fread(soki.data(), 1, length, f) != length ||
++                std::memcmp(soki.data(), "GPRF", 4) != 0 || soki[4] != SC2_SOKI)
++                soki.clear();
++        }
++        if (!soki.empty() && Entry(f, characters, uint32_t(46 + 39 * kSokiBlock + 37), at, length) && length > 0x80u) {
++            soki_select.resize(length);
++            if (std::fseek(f, long(at), SEEK_SET) || std::fread(soki_select.data(), 1, length, f) != length)
++                soki_select.clear();
++        }
++    }
+     if (ok && have_ui) SetUpTitles(f, ui, path);
++    if (ok) {
++        NameEntries(f, characters, "/4/");
++        if (have_ui) NameEntries(f, ui, "/2/");
++        const char *slash = std::strrchr(path, '/');
++#ifdef _WIN32
++        if (const char *back = std::strrchr(path, '\\'); back != nullptr && (slash == nullptr || back > slash)) slash = back;
++#endif
++        g_guests_name = slash != nullptr ? slash : path;
++        if (std::getenv("SC2_SOKI_READS")) recomp_kernel_read_source_hook = ReadLog;
++    }
+     std::fclose(f);
+     if (!ok) return false;
+ 
+@@ -497,6 +576,71 @@ bool ApplyGuestRoster(const char *path)
+         std::fprintf(stderr, "recomp sc2: character %d from the guests' file (block %d, cell %d)\n",
+                      guest.character, guest.block, guest.cell);
+     }
++    if (!soki.empty()) {
++        uint32_t words[4];
++        std::memcpy(words, soki.data(), sizeof words);
++        const uint32_t base = recomp_kernel_allocate_pool(uint32_t(soki.size()));
++        if (base) {
++            std::memcpy(recomp_memory(base, soki.size()), soki.data(), soki.size());
++            const uint32_t c = SC2_SOKI, record = kProfiles + 0xf8u * c;
++            std::memcpy(recomp_memory(record, 0xf8), soki.data() + 0x10, 0xf8);
++            for (uint32_t at = 0; at < 0x78u; at += 4u) {
++                const uint32_t offset = Get<uint32_t>(record + at);
++                if (offset) Put<uint32_t>(record + at, base + offset);
++            }
++            if (words[2]) Put<uint32_t>(kGlyphNames + 4u * c, base + words[2]);
++            /* He fights as Nightmare (17: the program's tables have nothing for 16 in a fight, which then never
++               starts), from his own block: sc2_soki_select swaps 17's block start while a player has him. */
++            Put<int16_t>(record + 0x86u, int16_t(kNightmare));
++            Put<int16_t>(kBlockStart + 2u * c, int16_t(46 + 39 * kSokiBlock));
++            Put<uint8_t>(kSecondCostume + c, Get<uint8_t>(kSecondCostume + uint32_t(kNightmare)));
++            std::memcpy(recomp_memory(kAllowed + 6u * c, 6), recomp_memory(kAllowed + 6u * kSpawn, 6), 6);
++            /* the cell as the profile has it (its icons the ones the file appends for him), this program's routine */
++            uint8_t cell[36];
++            std::memcpy(cell, soki.data() + words[3], sizeof cell);
++            std::memcpy(cell + 4, &kAvailable, 4);
++            std::memcpy(recomp_memory(kGrid + 36u * uint32_t(kSokiCell), sizeof cell), cell, sizeof cell);
++            Put<uint8_t>(kCellOf + c, uint8_t(kSokiCell));
++            /* the weapon's parts and the Arcade ending's row: Nightmare's */
++            std::memcpy(recomp_memory(kWeaponParts + 8u * c, 8), recomp_memory(kWeaponParts + 8u * uint32_t(kNightmare), 8), 8);
++            std::memcpy(recomp_memory(kEndings + 8u * c, 8), recomp_memory(kEndings + 8u * uint32_t(kNightmare), 8), 8);
++            /* the program's other tables by character that have a row for Nightmare and none for 16 (found by the
++               reads indexed by character: 0x813D1, 0x3A9F2, 0x81BDD, 0x81BFA, 0x890C0, 0x89120, 0xCF574, 0xEC90F):
++               Nightmare's row, so that nothing he loads is missing */
++            static const struct { uint32_t table, size; } kNightmareRows[] = {
++                {0x0017cd90u, 4}, {0x0019c570u, 2}, {0x0022ce28u, 4}, {0x0022cea0u, 4},
++                {0x0022e320u, 1}, {0x0022e344u, 1}, {0x0034a6b0u, 4}, {0x00369510u, 4},
++                /* the weapons' row by character (0x36A5D8, through the pointer at 0x604B58: 0xF5650 a weapon's
++                   record, 0xF6690 its name, 0xF66E0 its description); 16's is 0xFF, so the Extra modes' weapon
++                   choice had no weapon for him and named it with the empty name (0x188D4C, full-width spaces) */
++                {0x0036a5d8u, 1}};
++            for (const auto &t : kNightmareRows)
++                std::memcpy(recomp_memory(t.table + t.size * c, t.size),
++                            recomp_memory(t.table + t.size * uint32_t(kNightmare), t.size), t.size);
++            /* his profile text: the 38th of the profiles' (table 10, /2/503), which the installer appends; with a
++               /2/503 that has 37 the text getter (0xDE830) gives none, so nothing breaks */
++            Put<uint32_t>(0x0017cd90u + 4u * c, 0x0A000026u);
++            /* the select's animations: his copy of /4/1 (a pack: count, then each part's offset), its motions as
++               the select's slot 2 for a player on him (sc2_hooks.c, select_moves) */
++            if (soki_select.size() > 12u) {
++                uint32_t parts, bank;
++                std::memcpy(&parts, soki_select.data(), 4);
++                std::memcpy(&bank, soki_select.data() + 8, 4);
++                const uint32_t pool = parts >= 2u && bank < soki_select.size() ?
++                    recomp_kernel_allocate_pool(uint32_t(soki_select.size())) : 0u;
++                if (pool) {
++                    std::memcpy(recomp_memory(pool, soki_select.size()), soki_select.data(), soki_select.size());
++                    g_soki_select_bank = pool + bank;
++                    g_soki_select_pack = pool;
++                    g_soki_select = true;
++                }
++            }
++            g_soki = true;
++            g_roster_column = true;
++            std::fprintf(stderr, "recomp sc2: Soki (character %u) from the guests' file (block %d%s) [exe v57 (1.0.0), profile text 0x%x]\n", c, kSokiBlock,
++                         g_soki_select ? ", select animations" : "", Get<uint32_t>(0x0017cd90u + 4u * c));
++        }
++    }
+     if (g_roster_column) BalanceGrid();
+     ApplyGallery(!profiles[0].empty(), !profiles[1].empty(), special);   /* (Link, Heihachi) */
+     /* Their profiles, items of their own: the two the game leaves empty (48, 49), as every character's profile item
+@@ -576,6 +720,97 @@ extern "C" int sc2_guest_profile_item(uint32_t character)
+     return (character == 27u || character == 28u) && sc2::g_profile_item[character - 27u] ? int(48u + character - 27u) : -1;
+ }
+ 
++/* Soki fights as Nightmare (17) from his own block. Every lookup of a character's block (0x47440, 0x41000,
++   0x41040, 0x47480, 0x474D0) is wrapped (sc2_hooks.c): when the player it is for chose Soki, 17's block start is his
++   for that call alone. The player: the fighter argument, else a register pointing at a player (+0x58 the chosen
++   character, +0x5A the one fought as); with none, Soki's if a player has him and none has Nightmare. */
++namespace sc2 {
++uint32_t g_players[4];
++int32_t g_chosen[4];
++}
++
++extern "C" void sc2_soki_select(uint32_t player, int32_t character)
++{
++    using namespace sc2;
++    if (!g_soki) return;
++    int k = 0;
++    while (k < 4 && g_players[k] && g_players[k] != player) ++k;
++    if (k == 4) k = 0;
++    g_players[k] = player;
++    g_chosen[k] = character;
++}
++
++static int PlayerChose(uint32_t p, int32_t character)
++{
++    if (p < 0x10000u || p >= 0x4000000u - 0x100u || (p & 3u)) return -1;
++    const int16_t chosen = *(int16_t *)(void *)recomp_memory(p + 0x58u, 2u);
++    const int16_t fought = *(int16_t *)(void *)recomp_memory(p + 0x5au, 2u);
++    if (fought != 17 && fought != int16_t(SC2_SOKI)) return -1;
++    return chosen == character ? 1 : 0;
++}
++
++extern "C" int sc2_soki_for(uint32_t fighter, const uint32_t *registers, int count)
++{
++    using namespace sc2;
++    if (!g_soki) return 0;
++    if (fighter) {
++        const int r = PlayerChose(fighter, int32_t(SC2_SOKI));
++        if (r >= 0) return r;
++    }
++    for (int k = 0; k < count; ++k) {
++        const int r = PlayerChose(registers[k], int32_t(SC2_SOKI));
++        if (r >= 0) return r;
++    }
++    bool soki = false, nightmare = false;
++    for (int k = 0; k < 4; ++k) {
++        if (!g_players[k]) continue;
++        soki |= g_chosen[k] == int32_t(SC2_SOKI);
++        nightmare |= g_chosen[k] == kNightmare;
++    }
++    return soki && !nightmare;
++}
++
++extern "C" void sc2_soki_block(int soki)
++{
++    using namespace sc2;
++    static const int16_t own = Get<int16_t>(kBlockStart + 2u * uint32_t(kNightmare));
++    Put<int16_t>(kBlockStart + 2u * uint32_t(kNightmare), soki && g_soki ? int16_t(46 + 39 * kSokiBlock) : own);
++}
++
++/* The select's moves (0x41040 gives /4/1 to every character there): for a player on Soki, his own copy, whose
++   groups play his animations (the cursor on him, then chosen). 0 without it. */
++extern "C" uint32_t sc2_soki_select_moves(void)
++{
++    return sc2::g_soki && sc2::g_soki_select ? sc2::g_soki_select_bank : 0u;
++}
++
++extern "C" uint32_t sc2_soki_select_pack(void)
++{
++    return sc2::g_soki && sc2::g_soki_select ? sc2::g_soki_select_pack : 0u;
++}
++
++extern "C" int sc2_soki_chosen(void)
++{
++    for (int k = 0; k < 4; ++k)
++        if (sc2::g_players[k] && sc2::g_chosen[k] == int32_t(SC2_SOKI)) return 1;
++    return 0;
++}
++
++extern "C" int sc2_soki_loaded(void)
++{
++    return sc2::g_soki;
++}
++
++extern "C" int sc2_added_character(uint32_t character)
++{
++    return character == 27u || character == 28u || (character == SC2_SOKI && sc2::g_soki);
++}
++
++extern "C" int sc2_select_grid_extra(int cell)
++{
++    return cell >= 0 && cell < 30 && sc2::g_grid_balanced && sc2::g_extra_cell[cell];
++}
++
+ extern "C" int sc2_select_grid_balanced(void)
+ {
+     return sc2::g_grid_balanced;
+diff --git a/runtime/sc2_guest.h b/runtime/sc2_guest.h
+index cdb9bb3..32d5aec 100644
+--- a/runtime/sc2_guest.h
++++ b/runtime/sc2_guest.h
+@@ -46,6 +46,27 @@ void sc2_guest_weapon_bones(uint32_t player, uint32_t fighter);
+ 
+ /* Nonzero when the guests' file has this guest (Link 27, Heihachi 28). */
+ int sc2_guest_loaded(uint32_t character);
++
++/* Soki (Onimusha: Dawn of Dreams), a character added past the guests: ID 16 (one the program leaves empty), block 26
++   of the guests' file, his profile in its slot 38 (tools/soki). Nonzero once loaded. */
++#define SC2_SOKI 16u
++int sc2_soki_loaded(void);
++/* A player's character set (0x47C10): Soki fights from his block as Nightmare (sc2_guest.cpp). */
++void sc2_soki_select(uint32_t player, int32_t character);
++/* Whether a block lookup is for a player who chose Soki (the fighter, else registers that may point at one), and
++   17's block start for it (sc2_guest.cpp). */
++int sc2_soki_for(uint32_t fighter, const uint32_t *registers, int count);
++void sc2_soki_block(int soki);
++/* The motions of his copy of the select's moves (/4/1), in guest memory; 0 if the file has none. */
++uint32_t sc2_soki_select_moves(void);
++/* That copy itself (a pack: its moves are part 0), 0 if none. */
++uint32_t sc2_soki_select_pack(void);
++/* Nonzero while a player has Soki. */
++int sc2_soki_chosen(void);
++/* Nonzero for a character the game's own tables do not know: the guests (27, 28) and Soki. */
++int sc2_added_character(uint32_t character);
++/* The select grid's cells past the five rows that hold a character (Soki: cell 25, left of Random) */
++int sc2_select_grid_extra(int cell);
+ /* A guest's profile item (48 Link, 49 Heihachi), or -1 (no guest, or a guests' file without its unlock's picture) */
+ int sc2_guest_profile_item(uint32_t character);
+ /* The final boss's form against a guest: its own disc's (Link 9, Heihachi 11) when the guests' file has it, or the
+diff --git a/runtime/sc2_hooks.c b/runtime/sc2_hooks.c
+index 0abbe06..11ad255 100644
+--- a/runtime/sc2_hooks.c
++++ b/runtime/sc2_hooks.c
+@@ -11,6 +11,7 @@
+ #include "sc2_version.h"
+ #include "scene_freeze_adapter.h"
+ 
++#include <math.h>
+ #include <stdbool.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -106,14 +107,201 @@ void sc2_host_state_set(const Sc2HostState *state)
+    per-character switch has set the fighter's weapon-bone modes (+0xb54, nine
+    bytes; esi is the fighter). The guest's own modes go in before it runs
+    (sc2_guest.cpp). */
++/* (diagnosis, Soki's grip) the fighters on Soki, from the fighter setup: their pose's matrices go to a file */
++static uint32_t g_soki_fighter[2];
++static const int kLogBones = 0;   /* 1: Soki's pose matrices to logs/soki_huesos.bin (diagnosis) */
++static FILE *g_bones;
++static uint32_t g_bones_frame, g_bones_bytes;
++
++static FILE *bones_file(void)
++{
++    static int tried;
++    if (!tried) {
++        tried = 1;
++        char path[1024];
++        const char *app = getenv("APPDATA");
++        snprintf(path, sizeof path, "%s%s", app ? app : ".", app ? "\\Soulcalibur II\\logs\\soki_huesos.bin" : "/soki_huesos.bin");
++        g_bones = fopen(path, "wb");
++        fprintf(stderr, "recomp sc2: Soki's bones to %s (%s)\n", path, g_bones ? "open" : "could not open");
++    }
++    return g_bones;
++}
++
++static void bones_write(uint32_t kind, uint32_t a, uint32_t b, uint32_t c, uint32_t from, uint32_t size)
++{
++    FILE *f = bones_file();
++    if (!f || g_bones_bytes > 60u * 1024u * 1024u) return;
++    const uint32_t head[6] = {0x31424b53u, kind, g_bones_frame, a, b, c};
++    fwrite(head, 4, 6, f);
++    fwrite(recomp_memory(from, size), 1, size, f);
++    g_bones_bytes += 24u + size;
++}
++
+ static void weapon_bones_set(void)
+ {
+     const uint32_t esp = recomp_runtime.registers.esp;
+-    if (*recomp_memory_u32(esp) == 0x00047a0eu)
+-        sc2_guest_weapon_bones(*recomp_memory_u32(esp + 4u), recomp_runtime.registers.esi);
++    if (*recomp_memory_u32(esp) == 0x00047a0eu) {
++        const uint32_t player = *recomp_memory_u32(esp + 4u), fighter = recomp_runtime.registers.esi;
++        sc2_guest_weapon_bones(player, fighter);
++        int16_t id, chosen;
++        memcpy(&id, recomp_memory(player + 0x5au, 2), 2);
++        memcpy(&chosen, recomp_memory(player + 0x58u, 2), 2);
++        if (chosen == (int16_t)SC2_SOKI) id = chosen;
++        if (g_soki_fighter[0] == fighter) g_soki_fighter[0] = 0;
++        if (g_soki_fighter[1] == fighter) g_soki_fighter[1] = 0;
++        if (id == (int16_t)SC2_SOKI) g_soki_fighter[g_soki_fighter[0] ? 1 : 0] = fighter;
++        /* Soki's weapon on his right hand (9) always, outside the select (mode 10). He plays with Nightmare's
++           character data, whose case (0x478fa) gives the left hand (13) unless the player's +0xe0 is set; his
++           motions put the weapon on 9, and a weapon whose motion's hand is not the fighter's is moved from one
++           hand to the other (0x7FC38, with the standard skeleton), off his own hands. Measured (soki_huesos.bin):
++           on 9 the weapon is the motion's, exactly. */
++        if (id == (int16_t)SC2_SOKI && *recomp_memory_u32(0x00398700u) != 10u)
++            *(uint8_t *)recomp_memory(fighter + 0xb54u, 1) = 9u;
++    }
+     sub_00044360();
+ }
+ 
++/* Soki's left hand onto his sword's grip. His motions put both fists on the grip (measured: the fist's hollow on
++   the grip's line to a few millimetres), but the game blends other motions' arms into the stance after some
++   moves (guard, attacks: a few degrees in each arm joint, measured), and the left fist ends some centimetres off
++   the grip, the right one carrying the sword. So after the pose: a left fist near the grip (its hollow, the
++   hand's (0.078, -0.019, 0), within 5 cm of the grip's line, fading out at 10 cm) is moved onto it, the arm bent
++   at the elbow in its own plane (two-bone, the upper arm and forearm keep their lengths, the hand its turn).
++   Matrices: 4x4 floats, rows the axes, the fourth the position; 11 the upper arm, 12 the forearm, 13 the hand,
++   23 the sword (its rows scaled, its x the blade, the guard at its origin, the grip 0.49 toward the pommel). */
++static float v_dot(const float *a, const float *b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
++static float v_len(const float *a) { return sqrtf(v_dot(a, a)); }
++static void v_sub(float *o, const float *a, const float *b) { o[0] = a[0] - b[0]; o[1] = a[1] - b[1]; o[2] = a[2] - b[2]; }
++static void v_cross(float *o, const float *a, const float *b)
++{
++    const float x = a[1] * b[2] - a[2] * b[1], y = a[2] * b[0] - a[0] * b[2], z = a[0] * b[1] - a[1] * b[0];
++    o[0] = x; o[1] = y; o[2] = z;
++}
++/* the rotation taking a's direction to b's (column matrix, row-major 3x3) */
++static void rot_between(float *Q, const float *a, const float *b)
++{
++    float na = v_len(a), nb = v_len(b), A[3], B[3], v[3];
++    for (int i = 0; i < 9; ++i) Q[i] = (i % 4 == 0) ? 1.0f : 0.0f;
++    if (na < 1e-7f || nb < 1e-7f) return;
++    for (int i = 0; i < 3; ++i) { A[i] = a[i] / na; B[i] = b[i] / nb; }
++    v_cross(v, A, B);
++    const float sn = v_len(v), c = v_dot(A, B);
++    if (sn < 1e-7f) return;
++    const float k[3] = {v[0] / sn, v[1] / sn, v[2] / sn};
++    const float K[9] = {0, -k[2], k[1], k[2], 0, -k[0], -k[1], k[0], 0};
++    float KK[9];
++    for (int r = 0; r < 3; ++r)
++        for (int col = 0; col < 3; ++col)
++            KK[r * 3 + col] = K[r * 3] * K[col] + K[r * 3 + 1] * K[3 + col] + K[r * 3 + 2] * K[6 + col];
++    for (int i = 0; i < 9; ++i) Q[i] += sn * K[i] + (1.0f - c) * KK[i];
++}
++static void q_apply(float *o, const float *Q, const float *v)
++{
++    const float x = Q[0] * v[0] + Q[1] * v[1] + Q[2] * v[2], y = Q[3] * v[0] + Q[4] * v[1] + Q[5] * v[2],
++                z = Q[6] * v[0] + Q[7] * v[1] + Q[8] * v[2];
++    o[0] = x; o[1] = y; o[2] = z;
++}
++
++static void soki_left_hand(uint32_t out)
++{
++    float *Mu = (float *)recomp_memory(out + 11u * 64u, 64), *Me = (float *)recomp_memory(out + 12u * 64u, 64);
++    float *Mh = (float *)recomp_memory(out + 13u * 64u, 64), *Mw = (float *)recomp_memory(out + 23u * 64u, 64);
++    const float *S = Mu + 12, *E = Me + 12, *Hd = Mh + 12;
++    float hole[3], pom[3], C[3], delta[3], T[3];
++    for (int i = 0; i < 3; ++i) hole[i] = Hd[i] + 0.078f * Mh[i] - 0.019f * Mh[4 + i];
++    const float sc = v_len(Mw), L = 0.49f * sc;
++    if (sc < 1e-6f) return;
++    for (int i = 0; i < 3; ++i) pom[i] = -Mw[i] / sc;
++    float rel[3];
++    v_sub(rel, hole, Mw + 12);
++    const float u0 = v_dot(rel, pom);
++    if (u0 < -0.05f || u0 > L + 0.05f) return;
++    const float u = u0 < 0.03f ? 0.03f : u0 > L - 0.02f ? L - 0.02f : u0;
++    for (int i = 0; i < 3; ++i) C[i] = Mw[12 + i] + u * pom[i];
++    v_sub(delta, C, hole);
++    const float dist = v_len(delta);
++    const float w = dist < 0.05f ? 1.0f : dist > 0.10f ? 0.0f : (0.10f - dist) / 0.05f;
++    if (w <= 0.0f || dist < 1e-4f) return;
++    for (int i = 0; i < 3; ++i) T[i] = Hd[i] + w * delta[i];
++    float SE[3], EH[3], ST[3], v[3], E2[3], SE2[3], Q1[9], Q2[9], EH1[3], E2T[3];
++    v_sub(SE, E, S); v_sub(EH, Hd, E); v_sub(ST, T, S);
++    const float a = v_len(SE), b = v_len(EH), dst = v_len(ST);
++    if (a < 1e-4f || b < 1e-4f || dst < 1e-4f) return;
++    const float d = dst < a + b - 1e-4f ? dst : a + b - 1e-4f;
++    float uu[3] = {ST[0] / dst, ST[1] / dst, ST[2] / dst};
++    const float p = v_dot(SE, uu);
++    for (int i = 0; i < 3; ++i) v[i] = SE[i] - p * uu[i];
++    const float nv = v_len(v);
++    if (nv < 1e-6f) return;
++    for (int i = 0; i < 3; ++i) v[i] /= nv;
++    float ca = (a * a + d * d - b * b) / (2.0f * a * d);
++    ca = ca > 1.0f ? 1.0f : ca < -1.0f ? -1.0f : ca;
++    const float sa = sqrtf(1.0f - ca * ca);
++    for (int i = 0; i < 3; ++i) E2[i] = S[i] + a * (ca * uu[i] + sa * v[i]);
++    v_sub(SE2, E2, S);
++    rot_between(Q1, SE, SE2);
++    q_apply(EH1, Q1, EH);
++    v_sub(E2T, T, E2);
++    rot_between(Q2, EH1, E2T);
++    for (int r = 0; r < 3; ++r) {
++        q_apply(Mu + 4 * r, Q1, Mu + 4 * r);
++        q_apply(Me + 4 * r, Q1, Me + 4 * r);
++        q_apply(Me + 4 * r, Q2, Me + 4 * r);
++    }
++    const float n2 = v_len(E2T);
++    for (int i = 0; i < 3; ++i) { Me[12 + i] = E2[i]; Mh[12 + i] = E2[i] + E2T[i] / n2 * b; }
++}
++
++/* 0x34BC0(character): a character's own stage, from its row at 0x19C0C0 (40 bytes a character: +4 the stage, -1 for
++   the character table's (0x19D438 + 0xf8 * ID, +0x9e) by the Museum's mode): the Museum profile's stage (the attract
++   profiles' too, 0x4E99C, and its music, 0x34C74). Soki (16) has no row: the first one's, the Chapel (4). He takes
++   Mitsurugi's and Taki's, 5 (the Japanese castle under the cherry trees). */
++extern void sub_00034BC0(void);
++static void character_stage(void)
++{
++    const uint32_t c = *recomp_memory_u32(recomp_runtime.registers.esp + 4u);
++    sub_00034BC0();
++    const uint32_t was = recomp_runtime.registers.eax;
++    if (c == SC2_SOKI && sc2_soki_loaded()) recomp_runtime.registers.eax = 5u;
++    fprintf(stderr, "recomp sc2: character stage (0x34BC0) char %d mode %d: %d -> %d\n", (int)c,
++            (int)*(int16_t *)recomp_memory(0x0039895eu, 2), (int)was, (int)recomp_runtime.registers.eax);
++}
++
++/* 0x43760(character, n): the character's n-th home stage from the character table (0x19D438 + 0xf8 * ID: +0x8c
++   or +0x94 by 0x398990, the Museum's modes 9 and 15 +0x9e). Soki (16) has no row there (0x43730 gives none): 5. */
++extern void sub_00043760(void);
++static void home_stage(void)
++{
++    const uint32_t esp = recomp_runtime.registers.esp;
++    const uint32_t c = *recomp_memory_u32(esp + 4u), n = *recomp_memory_u32(esp + 8u);
++    sub_00043760();
++    const uint32_t was = recomp_runtime.registers.eax;
++    if (c == SC2_SOKI && sc2_soki_loaded()) recomp_runtime.registers.eax = 5u;
++    fprintf(stderr, "recomp sc2: home stage (0x43760) char %d n %d mode %d: %d -> %d\n", (int)c, (int)n,
++            (int)*(int16_t *)recomp_memory(0x0039895eu, 2), (int)(int16_t)was, (int)recomp_runtime.registers.eax);
++}
++
++/* 0x7F370 (thiscall: fighter; out matrices, mode): a fighter's pose. For Soki: his skeleton (the fighter's first
++   0xbd0 bytes: bone offsets, lengths, scale, modes) once a second, and every frame the 32 matrices out (bones,
++   then the nine weapon bones from +0x5c0) */
++extern void sub_0007F370(void);
++static void pose_build(void)
++{
++    const uint32_t esp = recomp_runtime.registers.esp, fighter = recomp_runtime.registers.ecx;
++    const uint32_t out = *recomp_memory_u32(esp + 4u), mode = *recomp_memory_u32(esp + 8u);
++    sub_0007F370();
++    if (fighter && (fighter == g_soki_fighter[0] || fighter == g_soki_fighter[1]) &&
++        *recomp_memory_u32(0x00398700u) != 10u)
++        soki_left_hand(out);
++    if (kLogBones && fighter && (fighter == g_soki_fighter[0] || fighter == g_soki_fighter[1])) {
++        const uint32_t k = fighter == g_soki_fighter[0] ? 0u : 1u;
++        if (g_bones_frame % 60u == 0u) bones_write(1u, k, fighter, mode, fighter, 0xbd0u);
++        bones_write(2u, k, out, mode, out, 32u * 64u);
++        ++g_bones_frame;
++        if (g_bones && g_bones_frame % 30u == 0u) fflush(g_bones);
++    }
++}
++
+ /* The movie scene's update (0x90280, thiscall). It asks its player for the
+    status (vtable +0x20); 3, finished, sets the done flag at +0xfc, and with
+    that flag set the update calls 0x90260(1) and the scene ends. --skip-intro
+@@ -217,7 +405,7 @@ static void cell_place(void)
+     memcpy(&step, recomp_memory(0x0017774Cu, 4u), 4u);
+     *f -= step * 0.5f;
+     /* (with the grid in rows of five, Random, cell 26 in the second column, stands alone under the middle one) */
+-    if (cell == 26u && sc2_select_grid_balanced()) *f += step;
++    if ((cell == 26u || sc2_select_grid_extra((int)cell)) && sc2_select_grid_balanced()) *f += step;
+ }
+ 
+ 
+@@ -287,10 +475,15 @@ static void cursor_move(void)
+     }
+     const int cell = c[2];
+     int to = -1;
+-    if (pressed & PAD_UP)
+-        to = cell == CELL_RANDOM ? open_in_column(22, -5) : open_in_column(cell - 5, -5) < 0 ? CELL_RANDOM : -1;
++    /* (an added character in cell 25 stands under the second column, left of Random: the first two columns go down
++       to it, and from it Up and Down go into the second column) */
++    const int below = cell % 5 <= 1 && sc2_select_grid_extra(25) && cell_open(25) ? 25 : CELL_RANDOM;
++    if (cell == 25 && sc2_select_grid_extra(25))
++        to = pressed & PAD_UP ? open_in_column(21, -5) : open_in_column(1, 5);
++    else if (pressed & PAD_UP)
++        to = cell == CELL_RANDOM ? open_in_column(22, -5) : open_in_column(cell - 5, -5) < 0 ? below : -1;
+     else
+-        to = cell == CELL_RANDOM ? open_in_column(2, 5) : open_in_column(cell + 5, 5) < 0 ? CELL_RANDOM : -1;
++        to = cell == CELL_RANDOM ? open_in_column(2, 5) : open_in_column(cell + 5, 5) < 0 ? below : -1;
+     if (to < 0 || to == cell) {
+         sub_0006B000();
+         return;
+@@ -446,10 +639,17 @@ static void character_available_bonus(void)
+ static void weapon_item(void)
+ {
+     const uint32_t character = recomp_runtime.registers.esi;
+-    if (character != 27u && character != 28u) {
++    if (!sc2_added_character(character)) {
+         sub_000566F0();
+         return;
+     }
++    /* (Soki's weapons are Nightmare's: his items) */
++    if (character == SC2_SOKI) {
++        recomp_runtime.registers.esi = 17u;
++        sub_000566F0();
++        recomp_runtime.registers.esi = character;
++        return;
++    }
+     recomp_runtime.registers.esi = 29u;
+     sub_000566F0();
+     recomp_runtime.registers.esi = character;
+@@ -474,7 +674,7 @@ static void character_item(void)
+         recomp_runtime.registers.esp += 4u;   /* the original's ret */
+         return;
+     }
+-    if (recomp_runtime.registers.eax == 27u || recomp_runtime.registers.eax == 28u) recomp_runtime.registers.eax = 29u;
++    if (sc2_added_character(recomp_runtime.registers.eax)) recomp_runtime.registers.eax = 29u;
+     sub_000569F0();
+ }
+ 
+@@ -527,7 +727,7 @@ static void character_float(void)
+ {
+     uint32_t *character = recomp_memory_u32(recomp_runtime.registers.esp + 4u);
+     const uint32_t was = *character;
+-    if (was == 27u || was == 28u) *character = 0u;
++    if (sc2_added_character(was)) *character = 0u;
+     sub_000F1390();
+     *character = was;
+ }
+@@ -538,15 +738,17 @@ static void character_float(void)
+ static void result_name(void)
+ {
+     const uint32_t character = *recomp_memory_u32(recomp_runtime.registers.esp + 4u);
+-    if ((character != 27u && character != 28u) || !sc2_guest_loaded(character)) {
++    const int soki = character == SC2_SOKI && sc2_soki_loaded();
++    if (!soki && ((character != 27u && character != 28u) || !sc2_guest_loaded(character))) {
+         sub_000D24F0();
+         return;
+     }
++    const char *name = soki ? "SOKI" : character == 27u ? "LINK" : "HEIHACHI";
+     uint8_t *row = recomp_memory(0x34A9E0u + 14u * 0x22u, 0x22u), kept[0x22];
+     memcpy(kept, row, sizeof kept);
+     memset(row, 0, sizeof kept);
+     row[0] = (uint8_t)character;
+-    memcpy(row + 1, character == 27u ? "LINK" : "HEIHACHI", character == 27u ? 4u : 8u);
++    memcpy(row + 1, name, strlen(name));
+     sub_000D24F0();
+     memcpy(recomp_memory(0x34A9E0u + 14u * 0x22u, 0x22u), kept, sizeof kept);
+ }
+@@ -565,12 +767,15 @@ static BeatenRows lend_beaten_rows(void)
+ {
+     enum { ROWS = 0x34AD10u, ROW = 0x22u, COUNTS = 0x398B8Cu };
+     BeatenRows rows = {{0u, 0u}, {0u, 0u}, 0u};
+-    for (uint32_t guest = 27u; guest <= 28u; ++guest) {
+-        if (!sc2_guest_loaded(guest) || *(uint16_t *)(void *)recomp_memory(COUNTS + guest * 2u, 2u) == 0u) continue;
++    static const uint32_t added[3] = {27u, 28u, SC2_SOKI};
++    for (unsigned g = 0; g < 3u && rows.count < 2u; ++g) {
++        const uint32_t guest = added[g];
++        if (!sc2_added_character(guest) || (guest != SC2_SOKI && !sc2_guest_loaded(guest)) ||
++            *(uint16_t *)(void *)recomp_memory(COUNTS + guest * 2u, 2u) == 0u) continue;
+         for (int row = 23; row >= 0; --row) {
+             const uint32_t at = ROWS + (uint32_t)row * ROW;
+             const uint8_t id = *recomp_memory(at, 1u);
+-            if (id == 27u || id == 28u || *(uint16_t *)(void *)recomp_memory(COUNTS + id * 2u, 2u) != 0u) continue;
++            if (id == 27u || id == 28u || id == SC2_SOKI || *(uint16_t *)(void *)recomp_memory(COUNTS + id * 2u, 2u) != 0u) continue;
+             rows.lent[rows.count] = at;
+             rows.kept[rows.count] = id;
+             *recomp_memory(at, 1u) = (uint8_t)guest;
+@@ -662,7 +867,7 @@ static void museum_characters(void)
+     const RecompRegisters saved = recomp_runtime.registers;
+     uint32_t state = 0u;
+     for (uint32_t character = 1u; character < 0x21u && state != 3u; ++character) {
+-        if (character == 27u || character == 28u) continue;
++        if (character == 27u || character == 28u || sc2_added_character(character)) continue;
+         kernel_call_guest(0x00056980u, &character, 1u);
+         const uint32_t own = recomp_runtime.registers.eax;
+         recomp_runtime.registers = saved;
+@@ -933,16 +1138,253 @@ static void loading_picture(void)
+     if (character == 27u || character == 28u) recomp_runtime.registers.eax = 29u;
+     sub_000594D0();
+ }
++/* 0x47C10(player, character): sets up a player's character (Soki: sc2_soki_select) */
++extern void sub_00047C10(void);
++static void player_character(void)
++{
++    const uint32_t esp = recomp_runtime.registers.esp;
++    const uint32_t player = *recomp_memory_u32(esp + 4u);
++    const int32_t character = (int32_t)*recomp_memory_u32(esp + 8u);
++    sub_00047C10();
++    sc2_soki_select(player, character);
++}
++
++/* The lookups of a character's block: for a player who chose Soki, 17's block is his for the call */
++extern void sub_00047440(void);
++extern void sub_00041000(void);
++extern void sub_00041040(void);
++extern void sub_00047480(void);
++extern void sub_000474D0(void);
++/* The voice loaders (0xEFF70: one of a player's banks 30-32, 0xF0210: all three) take the player and look up the
++   block with 0x41000(character, bank) and no player in reach: while they run, that player is the lookup's. */
++static uint32_t g_voice_player;
++extern void sub_000EFF70(void);
++extern void sub_000F0210(void);
++static void voice_load(void (*original)(void), const char *which)
++{
++    const uint32_t player = *recomp_memory_u32(recomp_runtime.registers.esp + 4u), was = g_voice_player;
++    g_voice_player = player;
++    if (sc2_soki_loaded() && player >= 0x10000u && player < 0x4000000u) {
++        static int n;
++        if (n++ < 40)
++            fprintf(stderr, "recomp sc2: voices %s player 0x%x chose %d as %d -> %s\n", which, player,
++                    *(int16_t *)(void *)recomp_memory(player + 0x58u, 2u), *(int16_t *)(void *)recomp_memory(player + 0x5au, 2u),
++                    sc2_soki_for(player, &player, 0) ? "Soki's" : "own");
++    }
++    original();
++    g_voice_player = was;
++}
++static void voice_load_one(void) { voice_load(sub_000EFF70, "one"); }
++static void voice_load_all(void) { voice_load(sub_000F0210, "all"); }
++
++/* (diagnosis) 0xDC820(id, language): a text, id = table << 24 | index. The profiles' (table 10, /2/503 part 0: the
++   characters' biographies, then the stages'): which index is asked for, and from where. */
++extern void sub_000DC820(void);
++static void text_get(void)
++{
++    const uint32_t esp = recomp_runtime.registers.esp, id = *recomp_memory_u32(esp + 4u);
++    if ((id >> 24) == 10u && sc2_soki_loaded()) {
++        static int n;
++        static uint32_t last = 0xffffffffu;
++        if (id != last && n < 200) {
++            ++n; last = id;
++            fprintf(stderr, "recomp sc2: profile text %u from 0x%x\n", id & 0xffffu, *recomp_memory_u32(esp));
++        }
++    }
++    sub_000DC820();
++}
++
++static int soki_lookup(void (*original)(void), int fighter_arg)
++{
++    const uint32_t esp = recomp_runtime.registers.esp;
++    const uint32_t regs[7] = {recomp_runtime.registers.esi, recomp_runtime.registers.edi, recomp_runtime.registers.eax,
++                              recomp_runtime.registers.ebx, recomp_runtime.registers.ecx, recomp_runtime.registers.edx,
++                              recomp_runtime.registers.ebp};
++    const uint32_t fighter = fighter_arg ? *recomp_memory_u32(esp + 4u) : g_voice_player;
++    const int soki = sc2_soki_loaded() && sc2_soki_for(fighter, regs, 7);
++    if (soki) sc2_soki_block(1);
++    original();
++    if (soki) sc2_soki_block(0);
++    return soki;
++}
++static void lookup_47440(void) { soki_lookup(sub_00047440, 0); }
++static void lookup_41000(void) { soki_lookup(sub_00041000, 0); }
++static void lookup_41040(void) { soki_lookup(sub_00041040, 0); }
++
++/* 0xDACA0, the script's query native (1): (player, count, args). A query of Soki's own, 120 (the game's go up to
++   0x79): (120, then, now, frames): 1 if the direction held now ([player+0x3C], relative: 8 forward, 2 back) is one in
++   the mask `now` (bit d for direction d) and one in the mask `then` was held in the last `frames` frames of the
++   history (0x140 entries of 12 bytes at +0x620, the next one at [+0x614]; what the game's query 2 reads): Soki's
++   back, forward + A. */
++extern void sub_000DACA0(void);
++static void script_query(void)
++{
++    const uint32_t esp = recomp_runtime.registers.esp, player = *recomp_memory_u32(esp + 4u);
++    const uint32_t count = *recomp_memory_u32(esp + 8u), args = *recomp_memory_u32(esp + 12u);
++    if (count >= 4u && args >= 0x10000u && args < 0x4000000u && player >= 0x10000u && player < 0x4000000u &&
++        *(uint16_t *)(void *)recomp_memory(args, 2u) == 120u) {
++        const uint16_t then = *(uint16_t *)(void *)recomp_memory(args + 2u, 2u);
++        const uint16_t now = *(uint16_t *)(void *)recomp_memory(args + 4u, 2u);
++        const int frames = *(int16_t *)(void *)recomp_memory(args + 6u, 2u);
++        const uint32_t held = *recomp_memory_u32(player + 0x3cu) & 0xfu;
++        uint32_t found = 0u;
++        if (held < 16u && (now >> held & 1u)) {
++            int k = (int)*recomp_memory_u32(player + 0x614u) - 1;
++            for (int i = 0; i < frames && i < 0x140; ++i) {
++                if (--k < 0) k = 0x13f;
++                const uint32_t d = *(uint16_t *)(void *)recomp_memory(player + 0x620u + 12u * (uint32_t)k, 2u) & 0xfu;
++                if (then >> d & 1u) { found = 1u; break; }
++            }
++        }
++        recomp_runtime.registers.eax = found;
++        recomp_runtime.registers.esp += 4u;
++        return;
++    }
++    sub_000DACA0();
++}
++
++/* (diagnosis, exe v56) 0xD8760, the script's effect native (3): (player, count, args): for a player on Soki (the
++   character chosen at +0x58), the effect's id and arguments, with the frame of its layer's motion and the "frame did
++   not advance" flag that makes the game skip the ids 1000 and up: which effects and sounds each move really plays */
++extern void sub_000D8760(void);
++static void effect_native(void)
++{
++    const uint32_t esp = recomp_runtime.registers.esp, player = *recomp_memory_u32(esp + 4u);
++    if (sc2_soki_loaded() && player >= 0x10000u && player < 0x4000000u &&
++        *(int16_t *)(void *)recomp_memory(player + 0x58u, 2u) == 16) {
++        static int n;
++        const uint32_t count = *recomp_memory_u32(esp + 8u), args = *recomp_memory_u32(esp + 12u);
++        const uint32_t st = *recomp_memory_u32(player + 0x2744u);
++        const uint16_t id = (args >= 0x10000u && args < 0x4000000u) ? *(uint16_t *)(void *)recomp_memory(args, 2u) : 0u;
++        /* (only the ids 1000 and up, effects and sounds, and 16: the per-frame ones, 6, 11, 14..., filled the log) */
++        if ((id >= 1000u || id == 16u) && n < 20000 && st >= 0x10000u && st < 0x4000000u) {
++            uint16_t a[8] = {0};
++            const uint32_t k = count < 8u ? count : 8u;
++            for (uint32_t i = 0; i < k; ++i) a[i] = *(uint16_t *)(void *)recomp_memory(args + 2u * i, 2u);
++            float frame; memcpy(&frame, recomp_memory(st + 8u, 4u), 4u);
++            ++n;
++            fprintf(stderr, "recomp sc2: soki efecto %u (%u %u %u %u %u) n%u cuadro %.1f quieto %d\n", a[0], a[1], a[2],
++                    a[3], a[4], a[5], count, frame, (int)*(int16_t *)(void *)recomp_memory(st + 0x1au, 2u));
++        }
++    }
++    sub_000D8760();
++}
++
++/* (diagnosis) 0x3E490(player, layer, motion, ...): the motions a player on Soki starts outside the select, the
++   first 400 (a motion repeated at once, once), to the log: which of Nightmare's motions stand, guard, walk... */
++extern void sub_0003E490(void);
++static void motion_start(void)
++{
++    const uint32_t esp = recomp_runtime.registers.esp, player = *recomp_memory_u32(esp + 4u);
++    const uint32_t mode = *recomp_memory_u32(0x00398700u);
++    if (sc2_soki_loaded() && player >= 0x10000u && player < 0x4000000u) {
++        static int n;
++        static uint32_t last[2][4], who[2];
++        const int16_t chosen = *(int16_t *)(void *)recomp_memory(player + 0x58u, 2u);
++        const uint32_t layer = *recomp_memory_u32(esp + 8u), motion = *recomp_memory_u32(esp + 12u);
++        int k = who[0] == player ? 0 : who[1] == player ? 1 : !who[0] ? 0 : !who[1] ? 1 : -1;
++        if (k < 0) { who[0] = who[1] = 0u; memset(last, 0xff, sizeof last); k = 0; }
++        who[k] = player;
++        /* one line when a player's layer changes motion (the stance and the blink restart on their own: not again) */
++        if (n < 6000 && (layer & 3u) == layer && motion != last[k][layer]) {
++            ++n; last[k][layer] = motion;
++            fprintf(stderr, "recomp sc2: fight motion mode %u char %d layer %u motion 0x%x (#%u) from 0x%x\n", mode, chosen,
++                    layer, motion, motion & 0xfffu, *recomp_memory_u32(esp));
++            if (chosen == (int16_t)SC2_SOKI) bones_write(3u, player, layer, motion, esp, 0u);
++        }
++    }
++    sub_0003E490();
++}
++
++/* 0x3DD90(player, moves): a player's moves. The select's (/4/1's, from 0x3981E8) for a player on Soki: his copy's,
++   whose script picks a character's group by its ID with his (16) where Nightmare's (17) was; so he gets a group,
++   and with it the cursor's animation, then the chosen one's (from his motions, select_moves). */
++extern void sub_0003DD90(void);
++static void player_moves(void)
++{
++    const uint32_t esp = recomp_runtime.registers.esp;
++    const uint32_t player = *recomp_memory_u32(esp + 4u), moves = *recomp_memory_u32(esp + 8u);
++    const uint32_t pack = *recomp_memory_u32(0x003981e8u), own = sc2_soki_select_pack();
++    const int swap = own && pack && player >= 0x10000u && moves == pack + *recomp_memory_u32(pack + 4u) &&
++                     *(int16_t *)(void *)recomp_memory(player + 0x58u, 2u) == (int16_t)SC2_SOKI;
++    if (swap) *recomp_memory_u32(esp + 8u) = own + *recomp_memory_u32(own + 4u);
++    sub_0003DD90();
++    if (swap) *recomp_memory_u32(esp + 8u) = moves;
++}
++
++/* 0x4ADD0(player): the select's setup of the character on a player's cell, from the moves the select loads once for
++   all (/4/1), whose motions (0x2NNN) are the player's slot 2 (+0x2770 + 4 * 2). A player on Soki (+0x58 16): his copy's
++   motions there, which play his animations (the cursor on him, then chosen); anyone else: the select's own back. */
++extern void sub_0004ADD0(void);
++static void select_moves(void)
++{
++    const uint32_t player = *recomp_memory_u32(recomp_runtime.registers.esp + 4u);
++    const uint32_t own = sc2_soki_select_moves();
++    if (own && player >= 0x10000u) {
++        const int16_t chosen = *(int16_t *)(void *)recomp_memory(player + 0x58u, 2u);
++        const uint32_t pack = *recomp_memory_u32(0x003981e8u);
++        const uint32_t common = pack ? pack + *recomp_memory_u32(pack + 8u) : 0u;
++        uint32_t *slot = recomp_memory_u32(player + 0x2770u + 8u);
++        if (chosen == (int16_t)SC2_SOKI) {
++            if (*slot != own) fprintf(stderr, "recomp sc2: Soki's select animations (player 0x%x)\n", player);
++            *slot = own;
++        } else if (*slot == own && common) {
++            *slot = common;
++        }
++    }
++    sub_0004ADD0();
++}
++/* The fight's name over the life bar (0x59F70 draws it, 0x59F50 gives it: the glyph name 0x1A2450 of a character
++   ID). For one whose row is empty while a player has Soki, his name (16). Each ID asked for, once, to the log. */
++extern void sub_00059F50(void);
++extern void sub_00059F70(void);
++static void glyph_name(void (*original)(void), uint32_t arg)
++{
++    static uint64_t seen;
++    uint32_t *character = recomp_memory_u32(recomp_runtime.registers.esp + arg);
++    const uint32_t was = *character;
++    const uint32_t name = was <= 0x20u ? *recomp_memory_u32(0x001a2450u + 4u * was) : 1u;
++    const int soki = name == 0u && sc2_soki_loaded() && sc2_soki_chosen();
++    if (was < 64u && !(seen >> was & 1u)) {
++        seen |= 1ull << was;
++        fprintf(stderr, "recomp sc2: name for character %u (0x%x)%s\n", was, name, soki ? ": Soki's" : "");
++    }
++    if (soki) *character = SC2_SOKI;
++    original();
++    *character = was;
++}
++static void name_of(void) { glyph_name(sub_00059F50, 4u); }
++static void name_draw(void) { glyph_name(sub_00059F70, 12u); }
++static void lookup_47480(void) { soki_lookup(sub_00047480, 1); }
++static void lookup_474d0(void) { soki_lookup(sub_000474D0, 0); }
+ 
+ RecompFunction recomp_sc2_hooks_lookup_manual(uint32_t address)
+ {
+     switch (address) {
+     case 0x00053b40u: return team_member_set;
+     case 0x000594d0u: return loading_picture;
++    case 0x00047c10u: return player_character;
++    case 0x00047440u: return lookup_47440;
++    case 0x00041000u: return lookup_41000;
++    case 0x00041040u: return lookup_41040;
++    case 0x00047480u: return lookup_47480;
++    case 0x000474d0u: return lookup_474d0;
++    case 0x000eff70u: return voice_load_one;
++    case 0x000dc820u: return text_get;
++    case 0x000f0210u: return voice_load_all;
++    case 0x00059f50u: return name_of;
++    case 0x0004add0u: return select_moves;
++    case 0x0003dd90u: return player_moves;
++    case 0x0003e490u: return motion_start;
++    case 0x000daca0u: return script_query;
++    case 0x00059f70u: return name_draw;
+     case 0x00056250u: return next_opponent;
+     case 0x000523a0u: return survival_draw_allowed;
+     case 0x00090280u: return movie_scene_update;
+     case 0x00044360u: return weapon_bones_set;
++    case 0x0007f370u: return pose_build;
++    case 0x00034bc0u: return character_stage;
++    case 0x00043760u: return home_stage;
+     case 0x0003bed0u: return fight_setup;
+     case 0x000502a0u: return scene_switch;
+     case 0x0002abc0u: return sprite_draw;
