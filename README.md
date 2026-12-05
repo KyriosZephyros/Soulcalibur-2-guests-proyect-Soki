@@ -1,4 +1,4 @@
-# Soki para SoulCalibur II Recomp
+# Personaje Soki para SoulCalibur II Recomp
 
 Mod que agrega a **Soki (Hideyasu Yuki)**, de *Onimusha: Dawn of Dreams*, como personaje nuevo en
 [SoulCalibur II Recomp](https://github.com/tmcleroy/soulcalibur2-recomp) 1.0.0, en su propio lugar de la selección
