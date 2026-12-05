@@ -82,4 +82,4 @@ Necesitas **SoulCalibur II Recomp 1.0.0** funcionando y Python 3.
 Mod de fans sin fines de lucro, hecho por **Kal** ([KyriosZephyros](https://github.com/KyriosZephyros)).
 *SoulCalibur II* es de Bandai Namco y *Onimusha: Dawn of Dreams* de Capcom; los modelos, animaciones y sonidos
 pertenecen a sus dueños. Basado en [SoulCalibur II Recomp](https://github.com/tmcleroy/soulcalibur2-recomp).
-Necesitas tu propia copia del juego.
+Necesitas tus propias copias del juego para que el mod funcione, el mod seguira sujeto a cambios.
